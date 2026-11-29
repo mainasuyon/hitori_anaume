@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<!-- Copyright (c) 2026 mainasuyon / MIT License -->
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ひとりにしてくれ 穴埋めツール(試作)</title>
+<style>
+:root{--bg:#fafaf7;--fg:#222;--mut:#666;--bd:#ccc;--ac:#2a6f6f;--ok:#2a7a3a;--ng:#b3261e;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#1c1c1a;--fg:#e8e8e4;--mut:#999;--bd:#444;--ac:#6fb8b8;--ok:#6fcf80;--ng:#ff8a80}}
+html{color-scheme:light dark}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,sans-serif}
+main{max-width:720px;margin:0 auto;padding:16px}
+h1{font-size:1.2rem;margin:.2em 0}
+p.d{color:var(--mut);font-size:.9rem;margin:.2em 0 1em}
+label{display:block;font-weight:600;margin:.8em 0 .3em}
+textarea,select{width:100%;box-sizing:border-box;font:14px/1.4 ui-monospace,monospace;background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:8px}
+textarea{height:16em}
+button{margin-top:.8em;padding:.6em 1.4em;font-size:1rem;border:0;border-radius:6px;background:var(--ac);color:var(--bg);cursor:pointer}
+#st{margin-top:.6em;min-height:1.5em}
+</style>
+</head>
+<body>
+<main>
+<h1>ひとりにしてくれ 穴埋めツール(試作)</h1>
+<p class="d">空白(0 または .)のあるマスを、同じ行・列の「等しい/異なる」関係を保ったまま数字で埋めます。処理はすべてこのブラウザ内で行われます。<br>
+回答部分（サイズ、問題盤面以降の、#,+,.の部分）は、あってもなくても無視されます。</p>
+<label for="fmt">入力形式</label>
+<select id="fmt"><option value="pencilbox">PencilBox形式</option></select>
+<label for="inp">問題</label>
+<textarea id="inp" spellcheck="false">6
+6
+1 0 0 0 3 0
+1 2 0 2 3 0
+1 0 5 0 3 0
+0 4 0 0 0 4
+0 0 5 0 0 0
+3 5 0 3 5 0
+# + + + # +
++ + + # + +
+# + + + # +
++ # + . + +
++ + # . . .
+# + + + # .</textarea>
+<button id="go">解く</button>
+<div id="st"></div>
+<label for="out">答え</label>
+<textarea id="out" readonly spellcheck="false"></textarea>
+</main>
+<script>
+// ---- 形式の登録: 後から puzz.link / ぱずぷれ を足せる ----
+const FORMATS = {
+  pencilbox: {
+    parse(text){
+      const L = text.split(/\r?\n/).map(s=>s.trim()).filter(s=>s.length);
+      const h = +L[0], w = +L[1];
+      if(!(h>0) || !(w>0)) throw new Error("1?2行目にサイズ(縦・横)が必要です");
+      if(h!==w) throw new Error("正方形の盤面のみ対応しています");
+      const g = [];
+      for(let j=0;j<h;j++){
+        const t = (L[2+j]||"").split(/\s+/);
+        if(t.length!==w) throw new Error((j+1)+"行目の要素数が"+w+"ではありません");
+        g.push(t.map(x=>{
+          if(x==="."||x==="0") return 0;
+          const v=+x; if(!Number.isInteger(v)||v<1||v>h) throw new Error("不正な値: "+x);
+          return v;
+        }));
+      }
+      return {n:h, g};
+    },
+    format(n, ans){ return n+"\n"+n+"\n"+ans.map(r=>r.join(" ")).join("\n")+"\n"; }
+  }
+};
+
+// ---- CNF生成(Python版 cnfgen00.py と同じ符号化) ----
+function buildCNF(n, g){
+  const v = (cell,p)=>cell*n+p;            // p: 1..n
+  const cls = [];
+  for(let c=0;c<n*n;c++){
+    const r=[]; for(let p=1;p<=n;p++) r.push(v(c,p)); cls.push(r);
+    for(let p=1;p<=n;p++) for(let q=p+1;q<=n;q++) cls.push([-v(c,p),-v(c,q)]);
+  }
+  const rel = (a,b,ga,gb)=>{
+    const same = ga&&gb&&ga===gb;
+    for(let p=1;p<=n;p++) cls.push([-v(a,p), same? v(b,p) : -v(b,p)]);
+  };
+  for(let j=0;j<n;j++) for(let a=0;a<n;a++) for(let b=a+1;b<n;b++)
+    rel(j*n+a, j*n+b, g[j][a], g[j][b]);
+  for(let i=0;i<n;i++) for(let a=0;a<n;a++) for(let b=a+1;b<n;b++)
+    rel(a*n+i, b*n+i, g[a][i], g[b][i]);
+  return {nv:n*n*n, cls};
+}
+
+// ---- 小さなCDCLソルバー(2-watched literals, 1UIP, 活動度, リスタート) ----
+function solveSAT(nv, cls){
+  const val=new Int8Array(nv+1), lvl=new Int32Array(nv+1), phase=new Int8Array(nv+1);
+  const reason=new Array(nv+1).fill(null), act=new Float64Array(nv+1);
+  const trail=[], tlim=[]; let qh=0, inc=1;
+  const W=Array.from({length:2*nv+2},()=>[]);
+  const li=l=>l>0?2*l:-2*l+1;
+  const lv=l=>l>0?val[l]:-val[-l];          // 1:真 -1:偽 0:未定
+  const enq=(l,r)=>{const x=Math.abs(l);val[x]=l>0?1:-1;lvl[x]=tlim.length;reason[x]=r;trail.push(l);};
+  for(const c0 of cls){
+    const c=[...new Set(c0)];
+    if(c.some(l=>c.includes(-l))) continue;
+    if(c.length===1){ if(lv(c[0])===-1) return null; if(lv(c[0])===0) enq(c[0],null); }
+    else { W[li(c[0])].push(c); W[li(c[1])].push(c); }
+  }
+  function propagate(){
+    while(qh<trail.length){
+      const f=-trail[qh++], ws=W[li(f)]; let i=0,j=0;
+      while(i<ws.length){
+        const c=ws[i++];
+        if(c[0]===f){c[0]=c[1];c[1]=f;}
+        if(lv(c[0])===1){ws[j++]=c;continue;}
+        let moved=false;
+        for(let k=2;k<c.length;k++) if(lv(c[k])!==-1){
+          c[1]=c[k]; c[k]=f; W[li(c[1])].push(c); moved=true; break;
+        }
+        if(moved) continue;
+        ws[j++]=c;
+        if(lv(c[0])===-1){ while(i<ws.length) ws[j++]=ws[i++]; ws.length=j; qh=trail.length; return c; }
+        enq(c[0],c);
+      }
+      ws.length=j;
+    }
+    return null;
+  }
+  function analyze(confl){
+    const seen=new Uint8Array(nv+1), learnt=[0]; let cnt=0,p=0,idx=trail.length-1,c=confl,bt=0;
+    do{
+      for(const q of c){
+        if(q===p) continue;
+        const x=Math.abs(q);
+        if(!seen[x]&&lvl[x]>0){
+          seen[x]=1; act[x]+=inc;
+          if(lvl[x]===tlim.length) cnt++; else { learnt.push(q); if(lvl[x]>bt) bt=lvl[x]; }
+        }
+      }
+      while(!seen[Math.abs(trail[idx--])]);
+      p=trail[idx+1]; c=reason[Math.abs(p)]; seen[Math.abs(p)]=0; cnt--;
+    }while(cnt>0);
+    learnt[0]=-p;
+    if(learnt.length>1){
+      let m=1; for(let k=2;k<learnt.length;k++) if(lvl[Math.abs(learnt[k])]>lvl[Math.abs(learnt[m])]) m=k;
+      [learnt[1],learnt[m]]=[learnt[m],learnt[1]];
+    }
+    return [learnt,bt];
+  }
+  function cancel(L){
+    if(tlim.length<=L) return;
+    const s=tlim[L];
+    for(let i=trail.length-1;i>=s;i--){const x=Math.abs(trail[i]);phase[x]=val[x];val[x]=0;reason[x]=null;}
+    trail.length=s; tlim.length=L; qh=s;
+  }
+  let conflicts=0, lim=100;
+  for(;;){
+    const confl=propagate();
+    if(confl){
+      if(tlim.length===0) return null;
+      conflicts++;
+      const [learnt,bt]=analyze(confl);
+      cancel(bt);
+      if(learnt.length===1) enq(learnt[0],null);
+      else { W[li(learnt[0])].push(learnt); W[li(learnt[1])].push(learnt); enq(learnt[0],learnt); }
+      inc*=1.05;
+      if(inc>1e100){ for(let k=1;k<=nv;k++) act[k]*=1e-100; inc*=1e-100; }
+    } else {
+      if(conflicts>=lim){ lim=conflicts+Math.floor(lim*1.5); cancel(0); continue; }
+      let best=0,ba=-1;
+      for(let k=1;k<=nv;k++) if(val[k]===0&&act[k]>ba){ba=act[k];best=k;}
+      if(!best) return val;
+      tlim.push(trail.length);
+      enq(phase[best]===1?best:-best,null);
+    }
+  }
+}
+
+// ---- 符号化とは独立な検証: 盤面を直接見て仕様を確認 ----
+function verify(n, g, a){
+  const ok=(x1,y1,x2,y2)=>{
+    const same = g[y1][x1]&&g[y2][x2]&&g[y1][x1]===g[y2][x2];
+    return same ? a[y1][x1]===a[y2][x2] : a[y1][x1]!==a[y2][x2];
+  };
+  for(let j=0;j<n;j++) for(let p=0;p<n;p++) for(let q=p+1;q<n;q++){
+    if(!ok(p,j,q,j)||!ok(j,p,j,q)) return false;
+  }
+  return true;
+}
+
+// ---- UI ----
+const $=id=>document.getElementById(id);
+function run(){
+  const st=$("st"), out=$("out"); out.value="";
+  let f=FORMATS[$("fmt").value], pz;
+  try{ pz=f.parse($("inp").value); }
+  catch(e){ st.style.color="var(--ng)"; st.textContent="入力エラー: "+e.message; return; }
+  const t0=performance.now();
+  const {nv,cls}=buildCNF(pz.n,pz.g);
+  const val=solveSAT(nv,cls);
+  const ms=Math.round(performance.now()-t0);
+  if(!val){ st.style.color="var(--ng)"; st.textContent="解なし(UNSAT)  "+ms+" ms"; return; }
+  const n=pz.n, ans=[];
+  for(let j=0;j<n;j++){ const r=[]; for(let i=0;i<n;i++){
+    for(let p=1;p<=n;p++) if(val[(j*n+i)*n+p]===1) r.push(p);
+  } ans.push(r); }
+  const good=verify(n,pz.g,ans);
+  out.value=f.format(n,ans);
+  st.style.color=good?"var(--ok)":"var(--ng)";
+  st.textContent=(good?"解けました(独立検証OK)":"解けましたが検証に失敗しました")+"  変数 "+nv+" / 節 "+cls.length+" / "+ms+" ms";
+}
+$("go").addEventListener("click",()=>{
+  $("st").style.color="var(--mut)"; $("st").textContent="計算中…";
+  setTimeout(run,20);
+});
+</script>
+</body>
+</html>
